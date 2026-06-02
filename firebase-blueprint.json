@@ -1,0 +1,34 @@
+{
+  "entities": {
+    "DrawRecord": {
+      "title": "Draw Record",
+      "description": "A record of a single wheel spin result.",
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "description": "The item that was drawn."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "When the record was created."
+        },
+        "userId": {
+          "type": "string",
+          "description": "The UID of the user who spun the wheel."
+        },
+        "userName": {
+          "type": "string",
+          "description": "Display name of the user."
+        }
+      },
+      "required": ["item", "createdAt", "userId", "userName"]
+    }
+  },
+  "firestore": {
+    "drawHistory/{historyId}": {
+      "schema": "DrawRecord",
+      "description": "Collection of all historical draw records."
+    }
+  }
+}

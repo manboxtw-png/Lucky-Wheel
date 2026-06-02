@@ -1,11 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
-import { Play, Settings2, Trophy, AlertCircle, History, Trash2 } from 'lucide-react';
+import { Play, Settings2, Trophy, AlertCircle, History, LogIn, LogOut, User as UserIcon } from 'lucide-react';
+import { auth, db, loginWithGoogle, logout, handleFirestoreError, OperationType } from './firebase';
+import { collection, addDoc, serverTimestamp, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { onAuthStateChanged, User } from 'firebase/auth';
 
 interface DrawRecord {
   id: string;
   item: string;
   timestamp: string;
+  userName?: string;
 }
 
 export default function App() {
@@ -14,21 +18,49 @@ export default function App() {
   const [rotation, setRotation] = useState(0);
   const [isSpinning, setIsSpinning] = useState(false);
   const [winner, setWinner] = useState<string | null>(null);
-  const [history, setHistory] = useState<DrawRecord[]>([]);
+  const [history, setHistory] = useState<DrawRecord[]>(() => {
+    try {
+      const saved = localStorage.getItem('drawHistory');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [user, setUser] = useState<User | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const transitionDuration = 5000; // 5 seconds for the physical ease-out feeling
 
-  // Load history from localStorage on mount
+  // Load user auth state
   useEffect(() => {
-    const savedHistory = localStorage.getItem('drawHistory');
-    if (savedHistory) {
-      try {
-        setHistory(JSON.parse(savedHistory));
-      } catch (e) {
-        console.error("Failed to parse history", e);
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Load history from Firestore
+  useEffect(() => {
+    const q = query(collection(db, 'drawHistory'), orderBy('createdAt', 'desc'), limit(50));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const records: DrawRecord[] = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        records.push({
+          id: doc.id,
+          item: data.item,
+          timestamp: data.createdAt ? new Date(data.createdAt.toDate()).toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute:'2-digit', second:'2-digit' }) : '...',
+          userName: data.userName
+        });
+      });
+      setHistory(records);
+      if (records.length > 0) {
+        localStorage.setItem('drawHistory', JSON.stringify(records));
       }
-    }
+    }, (error) => {
+      console.error("Firestore read failed, using local historical data.", error);
+    });
+    return () => unsubscribe();
   }, []);
 
   // Parse input text into items safely
@@ -143,7 +175,7 @@ export default function App() {
     setRotation(newRotation);
 
     // Wait exactly the CSS transition time to pop confetti
-    setTimeout(() => {
+    setTimeout(async () => {
       // Calculate Winner
       const sliceSize = 360 / items.length;
       const normalizedR = newRotation % 360;
@@ -155,17 +187,31 @@ export default function App() {
       setWinner(winningItem);
       setIsSpinning(false);
       
-      // Update History
       const newRecord: DrawRecord = {
         id: crypto.randomUUID(),
         item: winningItem,
-        timestamp: new Date().toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute:'2-digit', second:'2-digit' })
+        timestamp: new Date().toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute:'2-digit', second:'2-digit' }),
+        userName: user ? (user.displayName || 'Anonymous') : 'Guest'
       };
+      
+      // Update local optimistically
       setHistory(prev => {
-        const updated = [newRecord, ...prev];
+        const updated = [newRecord, ...prev].slice(0, 50);
         localStorage.setItem('drawHistory', JSON.stringify(updated));
         return updated;
       });
+
+      // Update History in Firestore
+      try {
+        await addDoc(collection(db, 'drawHistory'), {
+          item: winningItem,
+          createdAt: serverTimestamp(),
+          userId: user ? user.uid : 'anonymous',
+          userName: user ? (user.displayName || 'Anonymous') : 'Guest'
+        });
+      } catch (error) {
+        console.error("Firestore write failed, falling back to local storage only.", error);
+      }
 
       // Trigger Confetti
       confetti({
@@ -176,11 +222,6 @@ export default function App() {
       });
 
     }, transitionDuration);
-  };
-
-  const clearHistory = () => {
-    setHistory([]);
-    localStorage.removeItem('drawHistory');
   };
 
   return (
@@ -227,41 +268,68 @@ export default function App() {
              </>
           )}
         </button>
+        
+        {!user && (
+          <p className="text-xs text-center text-neutral-500 font-medium px-2">
+            登入以將您的名稱顯示在排行榜上，否則將以非會員身份標記
+          </p>
+        )}
 
         {/* History Section */}
         <div className="mt-2 flex flex-col gap-4 border-t border-neutral-700 pt-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-neutral-300 font-semibold">
               <History className="w-5 h-5" />
-              抽籤紀錄
+              全球抽籤紀錄
             </div>
-            {history.length > 0 && (
+            
+            {user ? (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-neutral-400 bg-neutral-800 px-2 py-1 rounded-md border border-neutral-700 flex items-center gap-1">
+                  <UserIcon className="w-3 h-3" />
+                  {user.displayName?.split(' ')[0]}
+                </span>
+                <button 
+                  onClick={logout}
+                  className="text-xs flex items-center gap-1 text-neutral-400 hover:text-white transition-colors p-1"
+                  title="登出"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
               <button 
-                onClick={clearHistory}
-                className="text-xs flex items-center gap-1 text-red-400 hover:text-red-300 transition-colors"
-                title="清空紀錄"
+                onClick={loginWithGoogle}
+                className="text-xs flex items-center gap-1 text-blue-400 hover:text-blue-300 transition-colors bg-blue-500/10 hover:bg-blue-500/20 px-3 py-1.5 rounded-full"
               >
-                <Trash2 className="w-4 h-4" />
-                清空
+                <LogIn className="w-3 h-3" />
+                登入記錄
               </button>
             )}
           </div>
           
           <div className="flex flex-col gap-2 max-h-40 md:max-h-56 overflow-y-auto pr-2 custom-scrollbar">
             {history.length === 0 ? (
-              <p className="text-sm text-neutral-500 italic text-center py-4">目前尚無抽籤紀錄</p>
+              <p className="text-sm text-neutral-500 italic text-center py-4">目前尚無排隊紀錄</p>
             ) : (
               history.map((record, index) => (
                 <div 
                   key={record.id} 
-                  className={`flex items-center justify-between p-3 rounded-xl border ${index === 0 ? 'border-yellow-500/30 bg-yellow-500/10' : 'border-neutral-700 bg-neutral-900'} transition-all`}
+                  className={`flex flex-col gap-1 p-3 rounded-xl border ${index === 0 ? 'border-yellow-500/30 bg-yellow-500/10' : 'border-neutral-700 bg-neutral-900'} transition-all`}
                 >
-                  <span className={`font-bold ${index === 0 ? 'text-yellow-400' : 'text-neutral-200'} truncate max-w-[65%]`}>
-                    {record.item}
-                  </span>
-                  <span className="text-xs text-neutral-500 font-mono">
-                    {record.timestamp}
-                  </span>
+                  <div className="flex items-center justify-between">
+                    <span className={`font-bold ${index === 0 ? 'text-yellow-400' : 'text-neutral-200'} truncate max-w-[70%]`}>
+                      {record.item}
+                    </span>
+                    <span className="text-xs text-neutral-500 font-mono">
+                      {record.timestamp}
+                    </span>
+                  </div>
+                  {record.userName && (
+                    <span className="text-[10px] text-neutral-400 font-medium">
+                      抽出者: {record.userName}
+                    </span>
+                  )}
                 </div>
               ))
             )}
